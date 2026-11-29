@@ -1,5 +1,5 @@
 ﻿<#
-  미니PC 발열관리 v1.1.1 - Firebat F1 (Ryzen 5 7640HS / Ryzen 7 H 255)
+  미니PC 발열관리 v1.1.2 - Firebat F1 (Ryzen 5 7640HS / Ryzen 7 H 255)
   MIT License (LICENSE.txt). Firebat 공식 프로그램이 아니며, 사용에 따른 책임은 사용자에게 있다.
 
   미니PC 발열을 줄이는 윈도우 전원 설정을 버튼 하나로 적용한다. 방법은 두 가지.
@@ -29,7 +29,7 @@ try { [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globaliz
 $ScriptPath = $MyInvocation.MyCommand.Path
 $AppDir = Split-Path -Parent $ScriptPath
 $AppName = '미니PC 발열관리'   # 전원 계획·바로가기 이름에도 쓰므로 버전은 넣지 않는다
-$AppVersion = 'v1.1.1'
+$AppVersion = 'v1.1.2'
 $Disclaimer = 'Firebat 공식 프로그램이 아니에요. 있는 그대로 제공되며, 사용에 따른 책임은 사용자에게 있어요.'
 
 # 관리자 권한으로 도는 프로그램이라 윈도우에 들어 있는 실행 파일은 경로째로 부른다
@@ -131,8 +131,12 @@ function Get-ActiveSchemeGuid {
 function Get-SchemeList {
     $list = @()
     foreach ($line in (Invoke-PowerCfg @('/list'))) {
-        if ("$line" -match "($GuidRx)\s*\((.*)\)") {
-            $list += [pscustomobject]@{ Guid = $Matches[1].ToLower(); Name = $Matches[2].Trim() }
+        # 계획이 있는지는 GUID만으로 판단한다. 이름(괄호 안)은 화면 표시용이라 못 읽어도 된다.
+        if ("$line" -match "($GuidRx)") {
+            $g = $Matches[1].ToLower()
+            $n = ''
+            if ("$line" -match "$GuidRx\s*\((.*)\)") { $n = $Matches[1].Trim() }
+            $list += [pscustomobject]@{ Guid = $g; Name = $n }
         }
     }
     return $list
@@ -189,8 +193,8 @@ function Clear-PreviousScheme {
         if (Test-Path -LiteralPath $LegacyStateDir) {
             $d = Get-Item -LiteralPath $LegacyStateDir -Force
             if (-not ($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
-                if (Test-Path -LiteralPath $LegacyStateFile) { Remove-Item -LiteralPath $LegacyStateFile -Force }
-                if (-not (Get-ChildItem -LiteralPath $LegacyStateDir -Force)) { Remove-Item -LiteralPath $LegacyStateDir -Force }
+                if (Test-Path -LiteralPath $LegacyStateFile -PathType Leaf) { Remove-Item -LiteralPath $LegacyStateFile -Force -Confirm:$false }
+                if (-not (Get-ChildItem -LiteralPath $LegacyStateDir -Force)) { Remove-Item -LiteralPath $LegacyStateDir -Force -Confirm:$false }
             }
         }
     } catch { }
@@ -348,7 +352,14 @@ function Set-Mode($m) {
     }
     if (-not $DryRun) {
         $st = Get-CurrentState
-        if (-not $st.IsMine -or $st.Boost -ne $m.Boost -or $st.MaxState -ne $m.MaxState -or $st.MaxFreq -ne $m.MaxFreq) {
+        if (-not $st.IsMine) {
+            # 바꾸라는 명령은 받아들여졌는데 쓰는 계획이 그대로다(정책으로 고정된 PC 등). 새로 만든 계획은 남기지 않는다.
+            if (-not $existed) {
+                try { if (Test-Scheme $GUID_MINE) { Invoke-PowerCfg -Change @('-delete', $GUID_MINE) | Out-Null }; Clear-PreviousScheme } catch { }
+            }
+            throw '전원 계획이 바뀌지 않았어요. 이 PC는 전원 계획 변경이 막혀 있을 수 있어요(회사·학교 PC의 정책 등).'
+        }
+        if ($st.Boost -ne $m.Boost -or $st.MaxState -ne $m.MaxState -or $st.MaxFreq -ne $m.MaxFreq) {
             throw ('적용 후 다시 읽어 보니 값이 달라요 (부스트 {0}, 최대 {1}%, 주파수 {2})' -f $st.Boost, $st.MaxState, $st.MaxFreq)
         }
     }
@@ -359,6 +370,8 @@ function Restore-Default {
     $script:Log.Clear()
     $script:RestoreSwitched = $false   # 쓰던 계획으로 바꿔 줬는지(이미 다른 계획을 쓰고 있었으면 $false)
     $schemes = Get-SchemeList
+    # 목록을 하나도 못 읽었으면 '없다'고 단정하지 않는다(기억을 지우지 않고 멈춘다)
+    if (@($schemes).Count -eq 0) { throw '전원 계획 목록을 읽지 못했어요. 잠시 뒤 다시 해 보세요.' }
     if (-not ($schemes | Where-Object { $_.Guid -eq $GUID_MINE })) {
         if (-not $DryRun) { Clear-PreviousScheme }   # 계획 없이 기억만 남아 있으면 치운다
         return $false
@@ -398,6 +411,8 @@ $LiveReader = {
             $i = 0
             foreach ($d in (Get-PhysicalDisk -ErrorAction Stop | Sort-Object { [int]$_.DeviceId })) {
                 $i++
+                # 하드디스크·USB 외장 디스크는 묻지 않는다(잠든 디스크를 깨우지 않게)
+                if ("$($d.MediaType)" -eq 'HDD' -or "$($d.BusType)" -eq 'USB') { continue }
                 try {
                     $rc = $d | Get-StorageReliabilityCounter -ErrorAction Stop
                     if ($rc.Temperature -gt 0) { $disks += [pscustomobject]@{ No = $i; Name = $d.FriendlyName; Temp = [int]$rc.Temperature } }
@@ -487,6 +502,10 @@ $BiosGuide = @'
   다른 모델용 파일을 올리면 고장 날 수 있습니다.
 
 [바꾼 뒤 화면이 안 나오면 - 바이오스 초기화]
+※ 윈도우의 '장치 암호화(BitLocker)'가 켜져 있으면, 바이오스를 바꾸거나 초기화한 뒤
+   복구 키를 묻는 화면이 나올 수 있습니다. 설정 > 개인 정보 및 보안 > 장치 암호화에서
+   켜져 있는지 보고, 켜져 있으면 복구 키를 먼저 확인해 두세요(마이크로소프트 계정의
+   '장치' 항목에서 볼 수 있습니다).
 1) 전원 어댑터를 뽑습니다.
 2) 본체를 열어 메인보드의 동전 배터리 선(커넥터)을 뽑습니다.
 3) 10분 넘게 기다렸다가 다시 꽂고 켭니다. 화면이 나올 때까지 평소보다 오래 걸릴 수 있습니다.
@@ -527,7 +546,7 @@ F1은 상판이 막힌 구조라 상판 쪽(SSD)이 특히 뜨거워지기 쉽�
 - 전원 불은 들어오는데 화면이 안 나오면, 선을 모두 뽑았다가 HDMI와 DP를 바꿔 가며
   다시 연결해 보세요.
 - 바이오스를 바꾼 뒤부터 그렇다면 바이오스를 초기화합니다('바이오스 설정 방법' 맨 아래 참고).
-- SSD를 빼고 켰을 때 바이오스 화면이 나오는지도 확인해 보세요.
+- 전원 어댑터를 뽑은 뒤 SSD를 빼고, 다시 켰을 때 바이오스 화면이 나오는지도 확인해 보세요.
 - 그래도 안 되면 더 만지지 말고 판매처에 교환·환불을 문의하세요.
   반품 기한이 지나기 전에 하는 것이 좋습니다.
 '@
@@ -806,6 +825,7 @@ function New-DesktopShortcut {
     $desk = ''
     if ($UserDesktop -and (Test-Path -LiteralPath $UserDesktop -PathType Container)) { $desk = $UserDesktop }
     if (-not $desk) { $desk = [Environment]::GetFolderPath('Desktop') }
+    if ($desk -match '^[A-Za-z]:$') { $desk += '\' }   # 바탕화면이 드라이브 맨 위(D:\)인 경우
     $ws = New-Object -ComObject WScript.Shell
     $lnk = $ws.CreateShortcut((Join-Path $desk "$AppName.lnk"))
     $lnk.TargetPath = $PsExe
